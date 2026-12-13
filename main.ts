@@ -1,65 +1,58 @@
-// Viral-breadth momentum bot for the pump.fun paper sprint (agent-fun/replay/v2).
-//
-// The hello message fixes the caps (open positions, orders per batch, the per-reply buy
-// size cap as a share of real reserve); every batch then carries one slot of chain
-// events, marks and fills, and this bot answers with the orders it wants decided on
-// that slot. Orders fill a couple of slots later, so pending buys are tracked here
-// and never double-sent.
-//
-// Idea: only join a coin when buying is broad and organic -- many distinct wallets
-// pushing net SOL in over the last minute-ish window, no single wallet dominating,
-// price rising but not vertical, and still near its peak. Start small, pyramid into
-// strength while the breadth signal stays alive, and leave on a stop-loss, a wide
-// trailing stop, or a time stop. A separate tiny probe programme round-trips enough
-// distinct active coins to satisfy the participation guardrail, paced so it is done
-// well inside a six-hour final window instead of at the end.
+// Sprint trader: ikut arus beli yang ramai dan bersih, tambah posisi saat
+// arus bertahan, keluar cepat saat nilai jatuh, dan selingi probe kecil
+// supaya jumlah mint round-trip mencapai target guardrail.
+import { runBot } from './vendor/makefun-bot.ts';
+import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 
-import { runBot, type OrderInput } from './vendor/makefun-bot.ts';
+const LAM = 1_000_000_000;
 
-const LAMPORTS = 1_000_000_000;
+// Jendela pengamatan (slot).
+const LONG_WIN = 60;
+const SHORT_WIN = 30;
 
-// Entry gates (rolling windows are in slots; a slot is roughly 0.4s).
-const WIN_LONG = 60;
-const WIN_SHORT = 30;
-const MIN_UNIQUE_BUYERS = 65;
-const MIN_NET_LONG_SOL = 13;
+// Gerbang masuk posisi utama.
+const MIN_UNIQUE_BUYERS = 70;
+const MIN_NET_LONG = 14;
 const MAX_TOP_BUYER_SHARE = 0.15;
 const MIN_BUYS_LONG = 20;
-const MIN_MOMENTUM = 0.05;
-const MAX_MOMENTUM = 2.0;
-const MIN_REAL_RESERVE_SOL = 10;
-const MAX_REAL_RESERVE_SOL = 60;
-const MIN_AGE_SLOTS = 80;
-const MIN_PEAK_RATIO = 0.75;
+const MOMENTUM_LOW = 0.05;
+const MOMENTUM_HIGH = 2.0;
+const RESERVE_LOW = 10;
+const RESERVE_HIGH = 60;
+const MIN_MINT_AGE = 80;
+const NEAR_PEAK = 0.75;
 
-// Sizing and exits for main positions.
-const FIRST_STAKE_SOL = 0.3;
-const ADD_STAKE_SOL = 0.3;
-const ADD_GAP_SLOTS = 2;
-const MAX_STAKE_PER_MINT_SOL = 3;
-const MAX_MAIN_EXPOSURE_SOL = 4;
+// Ukuran dan risiko posisi utama.
+const FIRST_STAKE = 0.2;
+const ADD_STAKE = 0.2;
+const ADD_GAP = 2;
+const MAX_STAKE_PER_MINT = 2;
+const MAX_EXPOSURE = 3;
 const MAX_MAIN_POSITIONS = 4;
-const BUY_SLIPPAGE_BPS = 400;
-const SELL_SLIPPAGE_BPS = 10_000;
-const STOP_LOSS_RATIO = 0.85;
-const TRAIL_ARM_RATIO = 1.08;
-const TRAIL_EXIT_RATIO = 0.75;
-const TIME_STOP_SLOTS = 600;
-const EQUITY_FLOOR_SOL = 7.5;
-const CASH_RESERVE_SOL = 0.05;
+const BUY_SLIP_BPS = 400;
+const SELL_SLIP_BPS = 10_000;
+const STOP_RATIO = 0.85;
+const TRAIL_ARM = 1.08;
+const TRAIL_DROP = 0.75;
+const TIME_STOP = 600;
+const EQUITY_FLOOR = 8.0;
+const CASH_RESERVE = 0.05;
 
-// Probe programme: small round trips on merely-active coins.
-const PROBE_SOL = 0.015;
-const PROBE_TARGET_DISTINCT = 26;
-const PROBE_HOLD_SLOTS = 55;
+// Probe kecil untuk mengejar target mint berbeda.
+const PROBE_SIZE = 0.015;
+const PROBE_TARGET = 26;
+const PROBE_HOLD = 55;
 const PROBE_PACE_SLOTS = 1400;
-const PROBE_SLIPPAGE_BPS = 700;
+const PROBE_SLIP_BPS = 700;
+const PROBE_STOP_RATIO = 0.7;
 
 interface TradeRec {
   slot: number;
-  buy: boolean;
+  isBuy: boolean;
   sol: number;
   user: string;
+  inLong: boolean;
+  inShort: boolean;
 }
 
 interface PriceRec {
@@ -68,27 +61,22 @@ interface PriceRec {
 }
 
 interface MintInfo {
-  mint: string;
   firstSlot: number;
   lastSlot: number;
-  peakPrice: number;
-  lastPrice: number;
-  realReserveSol: number;
   complete: boolean;
+  lastPrice: number;
+  peakPrice: number;
+  realReserve: number;
   trades: TradeRec[];
-  headLong: number;
-  headShort: number;
   netLong: number;
   netShort: number;
   buysLong: number;
-  buyVolumeLong: number;
-  buyerVolume: Map<string, number>;
+  buyVolLong: number;
+  buyerVol: Map<string, number>;
   prices: PriceRec[];
-  priceHead: number;
 }
 
 interface MainPos {
-  mint: string;
   firstSlot: number;
   lastAddSlot: number;
   stakeSent: number;
@@ -110,224 +98,297 @@ interface PendingMeta {
   kind: 'main' | 'probe';
   side: 'buy' | 'sell';
   mint: string;
-  amountSol: number;
-  costSol: number;
+  amount: number;
+  cost: number;
 }
 
 const infos = new Map<string, MintInfo>();
-const mains = new Map<string, MainPos>();
-const pendingMeta = new Map<string, PendingMeta>();
-const blacklisted = new Set<string>();
-const roundTripped = new Set<string>();
-const probed = new Set<string>();
+const mainPositions = new Map<string, MainPos>();
 const watchlist = new Set<string>();
+const blacklist = new Set<string>();
+const probedMints = new Set<string>();
+const roundTripped = new Set<string>();
+const pendingMeta = new Map<string, PendingMeta>();
+
 let probe: ProbePos | null = null;
-let firstBatchSlot = -1;
-let lastSweepSlot = -1;
 let haltMain = false;
-let orderSeq = 0;
+let startSlot = -1;
+let lastSweepSlot = -1;
+const idCounters = new Map<string, number>();
 
 function nextId(prefix: string): string {
-  orderSeq += 1;
-  return `${prefix}${orderSeq}`;
+  const n = (idCounters.get(prefix) ?? 0) + 1;
+  idCounters.set(prefix, n);
+  return `${prefix}${n}`;
 }
 
 function infoFor(mint: string, slot: number): MintInfo {
   let info = infos.get(mint);
-  if (info === undefined) {
+  if (!info) {
     info = {
-      mint,
       firstSlot: slot,
       lastSlot: slot,
-      peakPrice: 0,
-      lastPrice: 0,
-      realReserveSol: 0,
       complete: false,
+      lastPrice: 0,
+      peakPrice: 0,
+      realReserve: 0,
       trades: [],
-      headLong: 0,
-      headShort: 0,
       netLong: 0,
       netShort: 0,
       buysLong: 0,
-      buyVolumeLong: 0,
-      buyerVolume: new Map<string, number>(),
+      buyVolLong: 0,
+      buyerVol: new Map(),
       prices: [],
-      priceHead: 0,
     };
     infos.set(mint, info);
   }
   return info;
 }
 
+// Buang data yang keluar jendela; agregat dikurangi tepat sekali per trade.
 function prune(info: MintInfo, slot: number): void {
-  const longCut = slot - WIN_LONG;
-  while (info.headLong < info.trades.length && info.trades[info.headLong].slot <= longCut) {
-    const t = info.trades[info.headLong];
-    info.netLong -= t.buy ? t.sol : -t.sol;
-    if (t.buy) {
-      info.buysLong -= 1;
-      info.buyVolumeLong -= t.sol;
-      const left = (info.buyerVolume.get(t.user) ?? 0) - t.sol;
-      if (left <= 1e-12) info.buyerVolume.delete(t.user);
-      else info.buyerVolume.set(t.user, left);
+  const longCut = slot - LONG_WIN;
+  const shortCut = slot - SHORT_WIN;
+  let drop = 0;
+  for (const t of info.trades) {
+    if (t.inLong && t.slot <= longCut) {
+      t.inLong = false;
+      info.netLong -= t.isBuy ? t.sol : -t.sol;
+      if (t.isBuy) {
+        info.buysLong -= 1;
+        info.buyVolLong -= t.sol;
+        const left = (info.buyerVol.get(t.user) ?? 0) - t.sol;
+        if (left <= 1e-12) info.buyerVol.delete(t.user);
+        else info.buyerVol.set(t.user, left);
+      }
     }
-    info.headLong += 1;
+    if (t.inShort && t.slot <= shortCut) {
+      t.inShort = false;
+      info.netShort -= t.isBuy ? t.sol : -t.sol;
+    }
+    if (!t.inLong && !t.inShort && t.slot <= longCut) drop += 1;
+    else break;
   }
-  const shortCut = slot - WIN_SHORT;
-  while (info.headShort < info.trades.length && info.trades[info.headShort].slot <= shortCut) {
-    const t = info.trades[info.headShort];
-    info.netShort -= t.buy ? t.sol : -t.sol;
-    info.headShort += 1;
+  if (drop > 0) info.trades.splice(0, drop);
+
+  // Harga: simpan satu entri terakhir yang cukup tua sebagai referensi.
+  let keepFrom = 0;
+  for (let i = 0; i < info.prices.length; i++) {
+    if (info.prices[i].slot <= shortCut) keepFrom = i;
+    else break;
   }
-  if (info.headLong > 1024) {
-    info.trades.splice(0, info.headLong);
-    info.headShort -= info.headLong;
-    info.headLong = 0;
-  }
-  while (
-    info.priceHead + 1 < info.prices.length &&
-    info.prices[info.priceHead + 1].slot <= shortCut
-  ) {
-    info.priceHead += 1;
-  }
-  if (info.priceHead > 1024) {
-    info.prices.splice(0, info.priceHead);
-    info.priceHead = 0;
-  }
+  if (keepFrom > 0) info.prices.splice(0, keepFrom);
 }
 
-function referencePrice(info: MintInfo, slot: number): number {
-  if (info.prices.length === 0) return 0;
-  const rec = info.prices[info.priceHead];
-  if (rec.slot > slot - WIN_SHORT) return 0;
-  return rec.price;
+function referencePrice(info: MintInfo, slot: number): number | null {
+  if (info.prices.length === 0) return null;
+  const oldest = info.prices[0];
+  return oldest.slot <= slot - SHORT_WIN ? oldest.price : null;
 }
 
-function topBuyerShare(info: MintInfo): number {
-  if (info.buyVolumeLong <= 0) return 1;
-  let top = 0;
-  for (const v of info.buyerVolume.values()) if (v > top) top = v;
-  return top / info.buyVolumeLong;
+function notePrice(info: MintInfo, slot: number, price: number): void {
+  if (!(price > 0)) return;
+  info.lastPrice = price;
+  if (price > info.peakPrice) info.peakPrice = price;
+  const last = info.prices[info.prices.length - 1];
+  if (last && last.slot === slot) last.price = price;
+  else info.prices.push({ slot, price });
+}
+
+// Nilai jual perkiraan dari kurva constant-product, dipotong fee kasar.
+function holdingValue(state: BotState, mint: string): number {
+  const holding = state.positions.get(mint);
+  if (!holding) return 0;
+  const cost = Number(holding.cost_lamports) / LAM;
+  const curve = state.curves.get(mint);
+  if (!curve || curve.virtual_token_reserves <= 0n) return cost;
+  const vq = Number(curve.virtual_quote_reserves) / LAM;
+  const vt = Number(curve.virtual_token_reserves);
+  const tokens = Number(holding.token_amount);
+  return ((vq * tokens) / (vt + tokens)) * 0.9875;
+}
+
+function exposure(): number {
+  let total = 0;
+  for (const pos of mainPositions.values()) total += pos.stakeSent;
+  return total;
 }
 
 await runBot({
-  onHello(state) {
-    // Caps come from hello; nothing to precompute beyond noting the run has started.
-    void state.hello.caps.max_open_positions;
-  },
-
-  onBatch(state, batch) {
+  onBatch(state: BotState, batch: Batch): OrderInput[] {
     const slot = batch.slot;
-    if (firstBatchSlot < 0) {
-      firstBatchSlot = slot;
+    if (startSlot < 0) {
+      startSlot = slot;
       lastSweepSlot = slot;
     }
-    const caps = state.hello.caps;
     const orders: OrderInput[] = [];
-    let freeCash = Number(state.freeCashLamports()) / LAMPORTS;
+    const maxOrders = state.hello.caps.max_orders_per_batch;
+    let freeCash = Number(state.freeCashLamports()) / LAM;
+    let buysThisBatch = 0;
 
-    // Fold this slot's events into per-mint rolling windows.
+    const maxBuySol = (mint: string): number =>
+      Number(state.maxBuyLamports(mint)) / LAM;
+
+    // Kirim buy bila muat; kembalikan jumlah aktual yang terkirim.
+    const sendBuy = (
+      kind: 'main' | 'probe',
+      mint: string,
+      amount: number,
+      slipBps: number,
+    ): number => {
+      if (orders.length >= maxOrders) return 0;
+      if (!(amount > 0)) return 0;
+      if (freeCash < amount + CASH_RESERVE) return 0;
+      const actual = Math.min(amount, maxBuySol(mint));
+      if (actual < 0.01) return 0;
+      const clientId = nextId(kind === 'main' ? 'mb' : 'pb');
+      orders.push({
+        side: 'buy',
+        client_id: clientId,
+        mint,
+        quote_lamports: BigInt(Math.round(actual * LAM)),
+        max_slippage_bps: slipBps,
+      });
+      pendingMeta.set(clientId, { kind, side: 'buy', mint, amount: actual, cost: 0 });
+      freeCash -= actual;
+      buysThisBatch += 1;
+      return actual;
+    };
+
+    const sendSell = (
+      kind: 'main' | 'probe',
+      mint: string,
+      slipBps: number,
+    ): boolean => {
+      if (orders.length >= maxOrders) return false;
+      const holding = state.positions.get(mint);
+      if (!holding) return false;
+      const clientId = nextId(kind === 'main' ? 'ms' : 'ps');
+      orders.push({
+        side: 'sell',
+        client_id: clientId,
+        mint,
+        token_amount: holding.token_amount,
+        max_slippage_bps: slipBps,
+      });
+      pendingMeta.set(clientId, {
+        kind,
+        side: 'sell',
+        mint,
+        amount: 0,
+        cost: Number(holding.cost_lamports) / LAM,
+      });
+      return true;
+    };
+
+    // 1) Lipat event slot ini ke state per-mint.
     const touched = new Set<string>();
-    for (const e of batch.events) {
-      if (e.event === 'CreateEvent') {
-        const info = infoFor(e.mint, e.slot);
-        info.firstSlot = e.slot;
-        info.lastSlot = e.slot;
-        const vt = Number(BigInt(e.virtual_token_reserves));
-        const vq = Number(BigInt(e.virtual_quote_reserves));
-        if (vt > 0 && vq > 0) {
-          info.lastPrice = vq / vt;
-          if (info.lastPrice > info.peakPrice) info.peakPrice = info.lastPrice;
-          info.prices.push({ slot: e.slot, price: info.lastPrice });
-        }
-      } else if (e.event === 'TradeEvent') {
-        const info = infoFor(e.mint, e.slot);
-        prune(info, e.slot);
-        info.lastSlot = e.slot;
-        const vt = Number(BigInt(e.virtual_token_reserves));
-        const vq = Number(BigInt(e.virtual_quote_reserves));
-        info.realReserveSol = Number(BigInt(e.real_quote_reserves)) / LAMPORTS;
-        if (vt > 0 && vq > 0) {
-          info.lastPrice = vq / vt;
-          if (info.lastPrice > info.peakPrice) info.peakPrice = info.lastPrice;
-          const last = info.prices[info.prices.length - 1];
-          if (last !== undefined && last.slot === e.slot) last.price = info.lastPrice;
-          else info.prices.push({ slot: e.slot, price: info.lastPrice });
-        }
-        const sol = Number(BigInt(e.quote_amount)) / LAMPORTS;
-        info.trades.push({ slot: e.slot, buy: e.is_buy, sol, user: e.user });
-        info.netLong += e.is_buy ? sol : -sol;
-        info.netShort += e.is_buy ? sol : -sol;
-        if (e.is_buy) {
+    for (const ev of batch.events) {
+      if (ev.event === 'CreateEvent') {
+        const info = infoFor(ev.mint, slot);
+        info.lastSlot = slot;
+        const vt = Number(BigInt(ev.virtual_token_reserves));
+        const vq = Number(BigInt(ev.virtual_quote_reserves));
+        if (vt > 0) notePrice(info, slot, vq / vt);
+      } else if (ev.event === 'TradeEvent') {
+        const info = infoFor(ev.mint, slot);
+        prune(info, slot);
+        info.lastSlot = slot;
+        info.realReserve = Number(BigInt(ev.real_quote_reserves)) / LAM;
+        const vt = Number(BigInt(ev.virtual_token_reserves));
+        const vq = Number(BigInt(ev.virtual_quote_reserves));
+        if (vt > 0) notePrice(info, slot, vq / vt);
+        const sol = Number(BigInt(ev.sol_amount)) / LAM;
+        info.trades.push({
+          slot,
+          isBuy: ev.is_buy,
+          sol,
+          user: ev.user,
+          inLong: true,
+          inShort: true,
+        });
+        const signed = ev.is_buy ? sol : -sol;
+        info.netLong += signed;
+        info.netShort += signed;
+        if (ev.is_buy) {
           info.buysLong += 1;
-          info.buyVolumeLong += sol;
-          info.buyerVolume.set(e.user, (info.buyerVolume.get(e.user) ?? 0) + sol);
+          info.buyVolLong += sol;
+          info.buyerVol.set(ev.user, (info.buyerVol.get(ev.user) ?? 0) + sol);
         }
-        touched.add(e.mint);
+        touched.add(ev.mint);
       } else {
-        const info = infoFor(e.mint, e.slot);
+        const info = infoFor(ev.mint, slot);
         info.complete = true;
-        info.lastSlot = e.slot;
       }
     }
 
-    // Resolve fills from earlier orders.
-    for (const f of batch.fills) {
-      const meta = pendingMeta.get(f.client_id);
-      pendingMeta.delete(f.client_id);
-      if (meta === undefined) {
-        // Harness close (curve completed / flatten / write-off).
-        if (f.side === 'sell' && f.status === 'filled') {
-          roundTripped.add(f.mint);
-          mains.delete(f.mint);
-          if (probe !== null && probe.mint === f.mint) probe = null;
+    // 2) Selesaikan fill yang kembali.
+    for (const fill of batch.fills) {
+      const meta = pendingMeta.get(fill.client_id);
+      if (meta) pendingMeta.delete(fill.client_id);
+      const filled = fill.status === 'filled';
+      if (!meta) {
+        // Penutupan oleh harness (complete / flatten / writeoff).
+        if (fill.side === 'sell' && filled) {
+          roundTripped.add(fill.mint);
+          mainPositions.delete(fill.mint);
+          if (probe && probe.mint === fill.mint) probe = null;
         }
         continue;
       }
-      if (meta.kind === 'main') {
-        const pos = mains.get(meta.mint);
-        if (meta.side === 'buy') {
-          if (pos !== undefined) {
-            pos.pendingBuy = false;
-            if (f.status !== 'filled') {
-              pos.stakeSent -= meta.amountSol;
-              if (pos.stakeSent <= 0.001 && !state.positions.has(meta.mint)) {
-                mains.delete(meta.mint);
-              }
+      if (meta.kind === 'main' && meta.side === 'buy') {
+        const pos = mainPositions.get(meta.mint);
+        if (pos) {
+          pos.pendingBuy = false;
+          if (filled) {
+            pos.everHeld = true;
+          } else {
+            pos.stakeSent -= meta.amount;
+            if (pos.stakeSent <= 0.001 && !state.positions.has(meta.mint)) {
+              mainPositions.delete(meta.mint);
             }
           }
-        } else if (f.status === 'filled') {
-          const proceeds = Number(BigInt(f.quote_lamports)) / LAMPORTS;
+        }
+      } else if (meta.kind === 'main' && meta.side === 'sell') {
+        const pos = mainPositions.get(meta.mint);
+        if (filled) {
           roundTripped.add(meta.mint);
-          if (meta.costSol > 0 && proceeds < 0.9 * meta.costSol) {
-            blacklisted.add(meta.mint);
-          }
-          mains.delete(meta.mint);
-        } else if (pos !== undefined) {
+          const proceeds = Number(BigInt(fill.quote_lamports)) / LAM;
+          if (proceeds < 0.9 * meta.cost) blacklist.add(meta.mint);
+          mainPositions.delete(meta.mint);
+        } else if (pos) {
           pos.selling = false;
         }
-      } else if (meta.side === 'buy') {
-        if (probe !== null && probe.mint === meta.mint) {
-          if (f.status === 'filled') probe.open = true;
-          else probe = null;
+      } else if (meta.kind === 'probe' && meta.side === 'buy') {
+        if (probe && probe.mint === meta.mint) {
+          if (filled) {
+            probe.open = true;
+            probe.everHeld = true;
+          } else {
+            probe = null;
+          }
         }
-      } else if (f.status === 'filled') {
-        roundTripped.add(meta.mint);
-        if (probe !== null && probe.mint === meta.mint) probe = null;
-      } else if (probe !== null && probe.mint === meta.mint) {
-        probe.selling = false;
+      } else if (meta.kind === 'probe' && meta.side === 'sell') {
+        if (probe && probe.mint === meta.mint) {
+          if (filled) {
+            roundTripped.add(meta.mint);
+            probe = null;
+          } else {
+            probe.selling = false;
+          }
+        }
       }
     }
 
-    // Track which tracked positions are actually held; drop ones closed elsewhere.
-    for (const pos of [...mains.values()]) {
-      if (state.positions.has(pos.mint)) pos.everHeld = true;
+    // 3) Posisi yang hilang dari akun tanpa fill sell: anggap round-trip.
+    for (const [mint, pos] of [...mainPositions]) {
+      if (state.positions.has(mint)) pos.everHeld = true;
       else if (pos.everHeld && !pos.pendingBuy && !pos.selling) {
-        roundTripped.add(pos.mint);
-        mains.delete(pos.mint);
+        roundTripped.add(mint);
+        mainPositions.delete(mint);
       }
     }
-    if (probe !== null) {
+    if (probe) {
       if (state.positions.has(probe.mint)) probe.everHeld = true;
       else if (probe.everHeld && probe.open && !probe.selling) {
         roundTripped.add(probe.mint);
@@ -335,193 +396,136 @@ await runBot({
       }
     }
 
-    // Estimated sell value of a holding: constant-product output less curve fees.
-    const valueOf = (mint: string): number => {
+    // 4) Equity dan rem darurat.
+    let equity = Number(state.cash) / LAM;
+    for (const mint of state.positions.keys()) equity += holdingValue(state, mint);
+    if (equity <= EQUITY_FLOOR) haltMain = true;
+
+    // 5) Exit posisi utama lebih dulu.
+    for (const [mint, pos] of mainPositions) {
       const holding = state.positions.get(mint);
-      const curve = state.curves.get(mint);
-      if (holding === undefined) return 0;
-      if (curve === undefined || curve.virtual_token_reserves <= 0n) {
-        return Number(holding.cost_lamports) / LAMPORTS;
-      }
-      const tokens = Number(holding.token_amount);
-      const vt = Number(curve.virtual_token_reserves);
-      const vq = Number(curve.virtual_quote_reserves);
-      return ((vq * tokens) / (vt + tokens)) * 0.9875 / LAMPORTS;
-    };
-
-    let equity = Number(state.cash) / LAMPORTS;
-    for (const mint of state.positions.keys()) equity += valueOf(mint);
-    if (equity <= EQUITY_FLOOR_SOL) haltMain = true;
-
-    const sellAll = (kind: 'main' | 'probe', mint: string, costSol: number): boolean => {
-      const holding = state.positions.get(mint);
-      if (holding === undefined || orders.length >= caps.max_orders_per_batch) return false;
-      const id = nextId(kind === 'main' ? 'ms' : 'ps');
-      orders.push({
-        side: 'sell',
-        client_id: id,
-        mint,
-        token_amount: holding.token_amount,
-        max_slippage_bps: SELL_SLIPPAGE_BPS,
-      });
-      pendingMeta.set(id, { kind, side: 'sell', mint, amountSol: 0, costSol });
-      return true;
-    };
-
-    // Exits for main positions first, so a closing slot frees room in the same batch.
-    for (const pos of [...mains.values()]) {
-      const holding = state.positions.get(pos.mint);
-      if (holding === undefined || pos.selling || pos.pendingBuy) continue;
-      const cost = Number(holding.cost_lamports) / LAMPORTS;
-      const value = valueOf(pos.mint);
+      if (!holding || pos.selling || pos.pendingBuy) continue;
+      const value = holdingValue(state, mint);
+      const cost = Number(holding.cost_lamports) / LAM;
       if (value > pos.peakValue) pos.peakValue = value;
-      const stopLoss = cost > 0 && value <= STOP_LOSS_RATIO * cost;
+      const stopLoss = value <= STOP_RATIO * cost;
       const trailing =
-        cost > 0 &&
-        pos.peakValue >= TRAIL_ARM_RATIO * cost &&
-        value <= TRAIL_EXIT_RATIO * pos.peakValue;
-      const timeStop = slot - pos.firstSlot >= TIME_STOP_SLOTS;
+        pos.peakValue >= TRAIL_ARM * cost && value <= TRAIL_DROP * pos.peakValue;
+      const timeStop = slot - pos.firstSlot >= TIME_STOP;
       if (haltMain || stopLoss || trailing || timeStop) {
-        if (sellAll('main', pos.mint, cost)) pos.selling = true;
+        if (sendSell('main', mint, SELL_SLIP_BPS)) pos.selling = true;
       }
     }
 
-    // Probe exit after its short hold, or sooner if it is collapsing.
-    if (probe !== null && probe.open && !probe.selling) {
-      const holding = state.positions.get(probe.mint);
-      if (holding !== undefined) {
-        const cost = Number(holding.cost_lamports) / LAMPORTS;
-        const value = valueOf(probe.mint);
-        const heldLongEnough = slot - probe.buySlot >= PROBE_HOLD_SLOTS;
-        const collapsing = cost > 0 && value <= 0.7 * cost;
-        if (heldLongEnough || collapsing) {
-          if (sellAll('probe', probe.mint, cost)) probe.selling = true;
-        }
+    // 6) Exit probe.
+    if (probe && probe.open && !probe.selling && state.positions.has(probe.mint)) {
+      const holding = state.positions.get(probe.mint)!;
+      const value = holdingValue(state, probe.mint);
+      const cost = Number(holding.cost_lamports) / LAM;
+      if (slot - probe.buySlot >= PROBE_HOLD || value <= PROBE_STOP_RATIO * cost) {
+        if (sendSell('probe', probe.mint, SELL_SLIP_BPS)) probe.selling = true;
       }
     }
 
-    const mainExposure = (): number => {
-      let total = 0;
-      for (const pos of mains.values()) if (!pos.selling) total += pos.stakeSent;
-      return total;
-    };
-
-    const buy = (
-      kind: 'main' | 'probe',
-      mint: string,
-      amountSol: number,
-      slippageBps: number,
-    ): boolean => {
-      if (orders.length >= caps.max_orders_per_batch) return false;
-      if (amountSol <= 0 || freeCash < amountSol + CASH_RESERVE_SOL) return false;
-      const capSol = Number(state.maxBuyLamports(mint)) / LAMPORTS;
-      const amount = Math.min(amountSol, capSol);
-      if (amount < 0.01) return false;
-      const id = nextId(kind === 'main' ? 'mb' : 'pb');
-      orders.push({
-        side: 'buy',
-        client_id: id,
-        mint,
-        quote_lamports: BigInt(Math.floor(amount * LAMPORTS)),
-        max_slippage_bps: slippageBps,
-      });
-      pendingMeta.set(id, { kind, side: 'buy', mint, amountSol: amount, costSol: 0 });
-      freeCash -= amount;
-      return true;
-    };
-
-    // Pyramid into main positions while breadth is still alive and price holds up.
+    // 7) Pyramid add ke posisi utama yang arusnya masih hidup.
     if (!haltMain) {
-      for (const pos of [...mains.values()]) {
-        const holding = state.positions.get(pos.mint);
-        if (holding === undefined || pos.selling || pos.pendingBuy) continue;
-        if (slot - pos.lastAddSlot < ADD_GAP_SLOTS) continue;
-        if (pos.stakeSent >= MAX_STAKE_PER_MINT_SOL - 0.01) continue;
-        const exposure = mainExposure();
-        if (exposure >= MAX_MAIN_EXPOSURE_SOL - 0.01) continue;
-        const info = infos.get(pos.mint);
-        if (info === undefined || info.complete) continue;
+      for (const [mint, pos] of mainPositions) {
+        const holding = state.positions.get(mint);
+        if (!holding || pos.selling || pos.pendingBuy) continue;
+        if (slot - pos.lastAddSlot < ADD_GAP) continue;
+        if (pos.stakeSent >= MAX_STAKE_PER_MINT - 0.01) continue;
+        const exp = exposure();
+        if (exp >= MAX_EXPOSURE - 0.01) continue;
+        const info = infos.get(mint);
+        if (!info || info.complete) continue;
         prune(info, slot);
-        if (info.buyerVolume.size < 35) continue;
+        if (info.buyerVol.size < 35) continue;
         if (info.netLong < 3) continue;
-        if (info.peakPrice <= 0 || info.lastPrice < 0.65 * info.peakPrice) continue;
-        const cost = Number(holding.cost_lamports) / LAMPORTS;
-        if (cost > 0 && valueOf(pos.mint) < 0.88 * cost) continue;
-        const want = Math.min(
-          ADD_STAKE_SOL,
-          MAX_STAKE_PER_MINT_SOL - pos.stakeSent,
-          MAX_MAIN_EXPOSURE_SOL - exposure,
+        if (info.lastPrice < 0.65 * info.peakPrice) continue;
+        const value = holdingValue(state, mint);
+        const cost = Number(holding.cost_lamports) / LAM;
+        if (value < 0.88 * cost) continue;
+        const amount = Math.min(
+          ADD_STAKE,
+          MAX_STAKE_PER_MINT - pos.stakeSent,
+          MAX_EXPOSURE - exp,
+          maxBuySol(mint),
         );
-        const capSol = Number(state.maxBuyLamports(pos.mint)) / LAMPORTS;
-        const amount = Math.min(want, capSol);
         if (amount < 0.05) continue;
-        if (buy('main', pos.mint, amount, BUY_SLIPPAGE_BPS)) {
-          pos.stakeSent += amount;
+        const actual = sendBuy('main', mint, amount, BUY_SLIP_BPS);
+        if (actual > 0) {
+          pos.stakeSent += actual;
           pos.lastAddSlot = slot;
           pos.pendingBuy = true;
         }
       }
     }
 
-    // Fresh main entries from coins traded on this slot.
-    if (!haltMain && mains.size < MAX_MAIN_POSITIONS) {
+    // 8) Entry utama baru dari mint yang disentuh slot ini + watchlist.
+    if (!haltMain && mainPositions.size < MAX_MAIN_POSITIONS) {
+      for (const mint of touched) {
+        const info = infos.get(mint);
+        if (!info || info.complete) continue;
+        prune(info, slot);
+        if (info.buyerVol.size >= 55 && info.netLong >= 10) watchlist.add(mint);
+      }
+      const universe = new Set<string>([...touched, ...watchlist]);
       interface Candidate {
         mint: string;
         score: number;
       }
       const candidates: Candidate[] = [];
-      for (const mint of touched) {
-        const near = infos.get(mint);
-        if (near !== undefined && !near.complete) {
-          prune(near, slot);
-          if (near.buyerVolume.size >= 55 && near.netLong >= 10) watchlist.add(mint);
-        }
-      }
-      const entryUniverse = new Set<string>([...touched, ...watchlist]);
-      for (const mint of entryUniverse) {
-        if (mains.has(mint) || blacklisted.has(mint)) continue;
-        if (state.positions.has(mint)) continue;
-        if (probe !== null && probe.mint === mint) continue;
+      for (const mint of universe) {
         const info = infos.get(mint);
-        if (info === undefined || info.complete) {
-          watchlist.delete(mint);
-          continue;
-        }
+        if (!info) continue;
+        prune(info, slot);
         if (slot - info.lastSlot > 45) {
           watchlist.delete(mint);
           if (!touched.has(mint)) continue;
         }
-        prune(info, slot);
-        if (slot - info.firstSlot < MIN_AGE_SLOTS) continue;
-        if (info.realReserveSol < MIN_REAL_RESERVE_SOL) continue;
-        if (info.realReserveSol > MAX_REAL_RESERVE_SOL) continue;
-        if (info.buyerVolume.size < MIN_UNIQUE_BUYERS) continue;
-        if (info.netLong < MIN_NET_LONG_SOL) continue;
+        if (info.complete) continue;
+        if (mainPositions.has(mint) || blacklist.has(mint)) continue;
+        if (state.positions.has(mint)) continue;
+        if (probe && probe.mint === mint) continue;
+        const buyers = info.buyerVol.size;
+        if (buyers < MIN_UNIQUE_BUYERS) continue;
+        if (info.netLong < MIN_NET_LONG) continue;
         if (info.buysLong < MIN_BUYS_LONG) continue;
-        if (info.netShort < 0) continue;
-        if (info.peakPrice <= 0 || info.lastPrice < MIN_PEAK_RATIO * info.peakPrice) continue;
+        if (info.buyVolLong <= 0) continue;
+        let topBuyer = 0;
+        for (const vol of info.buyerVol.values()) if (vol > topBuyer) topBuyer = vol;
+        if (topBuyer > MAX_TOP_BUYER_SHARE * info.buyVolLong) continue;
         const ref = referencePrice(info, slot);
-        if (ref <= 0) continue;
+        if (ref === null || !(ref > 0)) continue;
         const momentum = info.lastPrice / ref - 1;
-        if (momentum < MIN_MOMENTUM || momentum > MAX_MOMENTUM) continue;
-        if (topBuyerShare(info) > MAX_TOP_BUYER_SHARE) continue;
-        candidates.push({ mint, score: info.netLong + info.buyerVolume.size * 0.05 });
+        if (momentum < MOMENTUM_LOW || momentum > MOMENTUM_HIGH) continue;
+        if (info.realReserve < RESERVE_LOW || info.realReserve > RESERVE_HIGH) continue;
+        if (slot - info.firstSlot < MIN_MINT_AGE) continue;
+        if (info.lastPrice < NEAR_PEAK * info.peakPrice) continue;
+        if (info.netShort < 0) continue;
+        candidates.push({ mint, score: info.netLong + buyers * 0.05 });
       }
-      candidates.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
+      candidates.sort((a, b) =>
+        b.score !== a.score ? b.score - a.score : a.mint < b.mint ? -1 : 1,
+      );
       for (const cand of candidates) {
-        if (mains.size >= MAX_MAIN_POSITIONS) break;
-        if (state.committedPositionCount() + orders.filter((o) => o.side === 'buy').length >= caps.max_open_positions) break;
-        const exposure = mainExposure();
-        if (exposure >= MAX_MAIN_EXPOSURE_SOL - 0.01) break;
-        const capSol = Number(state.maxBuyLamports(cand.mint)) / LAMPORTS;
-        const amount = Math.min(FIRST_STAKE_SOL, capSol, MAX_MAIN_EXPOSURE_SOL - exposure);
+        if (mainPositions.size >= MAX_MAIN_POSITIONS) break;
+        if (
+          state.committedPositionCount() + buysThisBatch >=
+          state.hello.caps.max_open_positions
+        ) {
+          break;
+        }
+        const exp = exposure();
+        if (exp >= MAX_EXPOSURE - 0.01) break;
+        const amount = Math.min(FIRST_STAKE, maxBuySol(cand.mint), MAX_EXPOSURE - exp);
         if (amount < 0.08) continue;
-        if (buy('main', cand.mint, amount, BUY_SLIPPAGE_BPS)) {
-          mains.set(cand.mint, {
-            mint: cand.mint,
+        const actual = sendBuy('main', cand.mint, amount, BUY_SLIP_BPS);
+        if (actual > 0) {
+          mainPositions.set(cand.mint, {
             firstSlot: slot,
             lastAddSlot: slot,
-            stakeSent: amount,
+            stakeSent: actual,
             peakValue: 0,
             pendingBuy: true,
             selling: false,
@@ -531,62 +535,63 @@ await runBot({
       }
     }
 
-    // Probe pacing: desired completions grow linearly and finish around two thirds
-    // through a six-hour window, so a short final never leaves the guardrail short.
-    if (probe === null && roundTripped.size < PROBE_TARGET_DISTINCT) {
-      const elapsed = slot - firstBatchSlot;
-      const desired = Math.min(
-        PROBE_TARGET_DISTINCT,
-        1 + Math.floor(elapsed / PROBE_PACE_SLOTS),
+    // 9) Probe berikutnya bila pace target belum tercapai.
+    const elapsed = slot - startSlot;
+    const desired = Math.min(PROBE_TARGET, 1 + Math.floor(elapsed / PROBE_PACE_SLOTS));
+    if (
+      probe === null &&
+      roundTripped.size < PROBE_TARGET &&
+      roundTripped.size < desired &&
+      state.committedPositionCount() + buysThisBatch <
+        state.hello.caps.max_open_positions
+    ) {
+      interface ProbeCand {
+        mint: string;
+        score: number;
+      }
+      const cands: ProbeCand[] = [];
+      for (const mint of touched) {
+        if (mainPositions.has(mint) || probedMints.has(mint)) continue;
+        if (blacklist.has(mint) || roundTripped.has(mint)) continue;
+        if (state.positions.has(mint)) continue;
+        const info = infos.get(mint);
+        if (!info || info.complete) continue;
+        prune(info, slot);
+        if (slot - info.firstSlot < 15) continue;
+        if (info.realReserve < 2 || info.realReserve > 80) continue;
+        if (info.buysLong < 6) continue;
+        if (info.buyerVol.size < 5) continue;
+        if (info.netLong < -1) continue;
+        if (info.lastPrice < 0.55 * info.peakPrice) continue;
+        if (maxBuySol(mint) < PROBE_SIZE) continue;
+        cands.push({ mint, score: info.netLong + info.buyerVol.size * 0.1 });
+      }
+      cands.sort((a, b) =>
+        b.score !== a.score ? b.score - a.score : a.mint < b.mint ? -1 : 1,
       );
-      const committed =
-        state.committedPositionCount() + orders.filter((o) => o.side === 'buy').length;
-      if (roundTripped.size < desired && committed < caps.max_open_positions) {
-        let bestMint = '';
-        let bestScore = -Infinity;
-        for (const mint of touched) {
-          if (mains.has(mint) || probed.has(mint) || blacklisted.has(mint)) continue;
-          if (state.positions.has(mint) || roundTripped.has(mint)) continue;
-          const info = infos.get(mint);
-          if (info === undefined || info.complete) continue;
-          prune(info, slot);
-          if (slot - info.firstSlot < 15) continue;
-          if (info.realReserveSol < 2 || info.realReserveSol > 80) continue;
-          if (info.buysLong < 6 || info.buyerVolume.size < 5) continue;
-          if (info.netLong < -1) continue;
-          if (info.peakPrice <= 0 || info.lastPrice < 0.55 * info.peakPrice) continue;
-          const capSol = Number(state.maxBuyLamports(mint)) / LAMPORTS;
-          if (capSol < PROBE_SOL) continue;
-          const score = info.netLong + info.buyerVolume.size * 0.1;
-          if (score > bestScore || (score === bestScore && mint < bestMint)) {
-            bestScore = score;
-            bestMint = mint;
-          }
-        }
-        if (bestMint !== '' && buy('probe', bestMint, PROBE_SOL, PROBE_SLIPPAGE_BPS)) {
-          probed.add(bestMint);
-          probe = {
-            mint: bestMint,
-            buySlot: slot,
-            open: false,
-            selling: false,
-            everHeld: false,
-          };
+      if (cands.length > 0) {
+        const mint = cands[0].mint;
+        const actual = sendBuy('probe', mint, PROBE_SIZE, PROBE_SLIP_BPS);
+        if (actual > 0) {
+          probedMints.add(mint);
+          probe = { mint, buySlot: slot, open: false, selling: false, everHeld: false };
         }
       }
     }
 
-    // Forget long-quiet coins so memory stays bounded over a full day of batches.
+    // 11) Sapu memori mint lama yang tidak lagi relevan.
     if (slot - lastSweepSlot >= 1000) {
       lastSweepSlot = slot;
-      for (const info of [...infos.values()]) {
+      for (const [mint, info] of [...infos]) {
         if (slot - info.lastSlot <= 400) continue;
-        if (mains.has(info.mint) || state.positions.has(info.mint)) continue;
-        if (probe !== null && probe.mint === info.mint) continue;
-        infos.delete(info.mint);
+        if (mainPositions.has(mint) || state.positions.has(mint)) continue;
+        if (probe && probe.mint === mint) continue;
+        infos.delete(mint);
+        watchlist.delete(mint);
       }
     }
 
-    return orders.slice(0, caps.max_orders_per_batch);
+    // Helper buy/sell sudah menolak order di atas cap per batch.
+    return orders;
   },
 });
